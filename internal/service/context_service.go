@@ -103,8 +103,8 @@ type ContextService struct {
 	// probe records a liveness heartbeat on each consumed message (nil = disabled).
 	probe *health.Probe
 
-	// sentimentFetcher provides market-sentiment gauges. Currently a stub that
-	// reports unavailable until a real source (CNN Fear & Greed) is wired.
+	// sentimentFetcher provides market-sentiment gauges, sourced from the CNN
+	// Fear & Greed index.
 	sentimentFetcher sentiment.Fetcher
 
 	// historyWriter banks market-context snapshots to TimescaleDB and feeds the
@@ -159,7 +159,7 @@ func NewContextService(cfg *config.Config, probe *health.Probe) *ContextService 
 		probe:            probe,
 		detector:         regime.NewDetectorWithClock(cfg.RegimeSymbols, cfg.SectorSymbols, clk),
 		trackedSymbols:   tracked,
-		sentimentFetcher: sentiment.NewStubFetcher(),
+		sentimentFetcher: sentiment.NewCNNFetcher(),
 		publishInterval:  30 * time.Second, // Publish at most every 30 seconds
 		clock:            clk,
 	}
@@ -333,8 +333,8 @@ func (s *ContextService) maybePublishContext() {
 		regime.ApplyMacroAdjustments(marketCtx, s.macroFetcher.Get())
 	}
 
-	// Sentiment is stubbed until a real source is wired; the stub reports
-	// unavailable, so marketCtx.Sentiment stays nil (omitted from the payload).
+	// A fetch error reports sentiment unavailable, so marketCtx.Sentiment stays
+	// nil (omitted from the payload) and the snapshot degrades gracefully.
 	if s.sentimentFetcher != nil {
 		if sig, err := s.sentimentFetcher.Fetch(); err == nil && sig.Available {
 			marketCtx.Sentiment = &sig
