@@ -1,15 +1,13 @@
 // Package sentiment provides market-sentiment gauges for the context service.
 //
-// This is currently a STUB: the wiring exists end-to-end (types, a Fetcher
-// interface, and a MarketContext field) but no real external source is
-// connected yet, so StubFetcher reports sentiment as unavailable. Consumers
-// treat unavailable sentiment as a no-op, exactly like macro signals when FRED
-// is down.
+// CNNFetcher is the real source: it reads the CNN Fear & Greed index, a
+// composite that already subsumes put/call. StubFetcher remains as the no-op
+// fallback; consumers treat unavailable sentiment as a no-op, exactly like
+// macro signals when FRED is down.
 //
-// Real sources, in value order (see StubFetcher.Fetch TODOs):
-//   - CNN Fear & Greed  — a composite that already subsumes put/call. HIGH value.
-//   - CBOE put/call      — low marginal value (inside Fear & Greed). LOW.
-//   - AAII bull/bear     — weekly, membership-gated, no clean free API. LOW.
+// Sources not wired, in value order:
+//   - CBOE put/call — low marginal value (inside Fear & Greed). LOW.
+//   - AAII bull/bear — weekly, membership-gated, no clean free API. LOW.
 package sentiment
 
 // Signals holds market-sentiment gauges. Available is false until a real source
@@ -31,7 +29,7 @@ type Fetcher interface {
 }
 
 // StubFetcher is a permissive placeholder that always reports sentiment as
-// unavailable. Swap in a real fetcher (see Fetch TODOs) later.
+// unavailable. CNNFetcher is the real source.
 type StubFetcher struct{}
 
 // NewStubFetcher returns a StubFetcher.
@@ -39,12 +37,9 @@ func NewStubFetcher() *StubFetcher { return &StubFetcher{} }
 
 // Fetch returns unavailable sentiment.
 //
-// TODO(C7): implement real sources, highest value first —
-//   - CNN Fear & Greed: GET production.dataviz.cnn.io/index/fearandgreed/graphdata
-//     (unofficial JSON; parse fear_and_greed.score). Populate FearGreed +
-//     FearGreedLabel via ClassifyFearGreed, Source="cnn", Available=true.
-//   - CBOE put/call and AAII: only if a stable free source materialises; both
-//     are low marginal value for a small account today.
+// TODO(C7): remaining sources — CBOE put/call and AAII, only if a stable free
+// source materialises; both are low marginal value for a small account today.
+// CNN Fear & Greed is implemented by CNNFetcher.
 func (StubFetcher) Fetch() (Signals, error) {
 	return Signals{Available: false}, nil
 }
