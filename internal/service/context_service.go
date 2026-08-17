@@ -28,6 +28,14 @@ const (
 	historyLookback = 35 * 24 * time.Hour
 	// historyMaxPoints caps the rows pulled per publish for derivative computation.
 	historyMaxPoints = 5000
+	// HeartbeatPublishInterval is how long the context may go unchanged before it
+	// is republished anyway, so downstream consumers always see a live key.
+	//
+	// redis.ContextTTL must stay well above this — if the key expires before the
+	// heartbeat republishes it, `market:context` goes missing every cycle and
+	// pipeline-watchdog pages a false stall. Enforced by
+	// TestContextTTLExceedsHeartbeat.
+	HeartbeatPublishInterval = 5 * time.Minute
 )
 
 // IndicatorEvent represents an incoming indicator message from analytics-service.
@@ -400,7 +408,7 @@ func (s *ContextService) hasContextChanged(ctx *regime.MarketContext) bool {
 	}
 
 	// Publish periodically even without change
-	if s.clock.Now().Sub(s.lastPublish) > 5*time.Minute {
+	if s.clock.Now().Sub(s.lastPublish) > HeartbeatPublishInterval {
 		return true
 	}
 
