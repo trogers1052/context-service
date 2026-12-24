@@ -60,6 +60,13 @@ type MarketContext struct {
 	SP500Trend         *SP500Trend         `json:"sp500_trend,omitempty"`
 	Breadth            *Breadth            `json:"breadth,omitempty"`
 	CapitalTemperature *CapitalTemperature `json:"capital_temperature,omitempty"`
+	// RegimeBasis says which timeframe the SPY/QQQ regime was classified on:
+	// "daily" (normal) or "intraday" (fallback when daily bars are unavailable).
+	RegimeBasis string `json:"regime_basis,omitempty"`
+	// RegimeObserved is the raw classification when it differs from the
+	// published (stabilized) Regime, i.e. a change awaiting confirmation.
+	RegimeObserved     Regime              `json:"regime_observed,omitempty"`
+	RegimePendingSince *time.Time          `json:"regime_pending_since,omitempty"`
 	Sentiment          *sentiment.Signals  `json:"sentiment,omitempty"`
 	MacroSignals       *macro.MacroSignals `json:"macro_signals,omitempty"`
 	Timestamp          time.Time           `json:"timestamp"`
@@ -102,9 +109,13 @@ type Breadth struct {
 type Detector struct {
 	mu               sync.RWMutex
 	symbolIndicators map[string]*Indicators
-	regimeSymbols    []string
-	sectorSymbols    []string
-	clock            clock.Clock
+	// dailyIndicators holds daily-timeframe indicators for the regime symbols
+	// (see internal/daily). When present and fresh they are used for regime
+	// classification and the S&P trend instead of the 1-minute stream.
+	dailyIndicators map[string]*Indicators
+	regimeSymbols   []string
+	sectorSymbols   []string
+	clock           clock.Clock
 }
 
 // NewDetector creates a new regime detector driven by the real system clock.
@@ -123,6 +134,7 @@ func NewDetectorWithClock(regimeSymbols, sectorSymbols []string, clk clock.Clock
 	}
 	return &Detector{
 		symbolIndicators: make(map[string]*Indicators),
+		dailyIndicators:  make(map[string]*Indicators),
 		regimeSymbols:    regimeSymbols,
 		sectorSymbols:    sectorSymbols,
 		clock:            clk,
@@ -165,7 +177,49 @@ func (d *Detector) GetIndicators(symbol string) *Indicators {
 	return d.symbolIndicators[symbol]
 }
 
-// AnalyzeSymbol determines the regime for a single symbol
+// DailyMaxAge is how old daily indicators may be before the detector stops
+// trusting them and falls back to the intraday stream. It spans a weekend
+// plus a refresh gap: the daily closes themselves only change once a session.
+const DailyMaxAge = 80 * time.Hour
+
+// SetDailyIndicators stores daily-timeframe indicators for a regime symbol.
+// ind.Timestamp must be when they were computed; it drives the freshness check.
+func (d *Detector) SetDailyIndicators(ind *Indicators) {
+	if ind == nil {
+		return
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.dailyIndicators[ind.Symbol] = ind
+}
+
+// freshDaily returns the daily indicators for symbol if present, fresh and
+// carrying a 200-day SMA; otherwise nil. Caller must NOT hold d.mu.
+func (d *Detector) freshDaily(symbol string) *Indicators {
+	d.mu.RLock()
+	ind := d.dailyIndicators[symbol]
+	clk := d.clock
+	d.mu.RUnlock()
+	if ind == nil || ind.SMA200 == 0 || ind.Close == 0 {
+		return nil
+	}
+	if clk.Now().Sub(ind.Timestamp) > DailyMaxAge {
+		return nil
+	}
+	return ind
+}
+
+// regimeAnalysis classifies symbol on daily indicators when fresh, falling
+// back to the intraday stream. Returns the analysis and the basis used.
+func (d *Detector) regimeAnalysis(symbol string) (*SymbolRegime, string) {
+	if ind := d.freshDaily(symbol); ind != nil {
+		return analyzeIndicators(symbol, ind), "daily"
+	}
+	return d.AnalyzeSymbol(symbol), "intraday"
+}
+
+// AnalyzeSymbol determines the regime for a single symbol from the latest
+// intraday (stream) indicators.
 func (d *Detector) AnalyzeSymbol(symbol string) *SymbolRegime {
 	d.mu.RLock()
 	indicators, exists := d.symbolIndicators[symbol]
@@ -174,6 +228,11 @@ func (d *Detector) AnalyzeSymbol(symbol string) *SymbolRegime {
 	if !exists || indicators == nil {
 		return nil
 	}
+	return analyzeIndicators(symbol, indicators)
+}
+
+// analyzeIndicators classifies one symbol's regime from a set of indicators.
+func analyzeIndicators(symbol string, indicators *Indicators) *SymbolRegime {
 
 	// Reject zero-value indicators that indicate missing/incomplete data.
 	// SMA200=0 would make any positive close appear "above SMA200" (bullish),
@@ -280,16 +339,19 @@ func (d *Detector) GetMarketContext() *MarketContext {
 		UpdatedAt:      now,
 	}
 
-	// Analyze SPY
-	spyRegime := d.AnalyzeSymbol("SPY")
+	// Analyze SPY and QQQ — on daily bars when available (see internal/daily).
+	spyRegime, spyBasis := d.regimeAnalysis("SPY")
 	if spyRegime != nil {
 		ctx.SPYRegime = spyRegime
+		ctx.RegimeBasis = spyBasis
 	}
 
-	// Analyze QQQ
-	qqqRegime := d.AnalyzeSymbol("QQQ")
+	qqqRegime, qqqBasis := d.regimeAnalysis("QQQ")
 	if qqqRegime != nil {
 		ctx.QQQRegime = qqqRegime
+		if ctx.RegimeBasis == "" || qqqBasis == "intraday" {
+			ctx.RegimeBasis = qqqBasis // report "intraday" if either fell back
+		}
 	}
 
 	// Treat UNKNOWN regime the same as missing for combination purposes
@@ -319,9 +381,13 @@ func (d *Detector) GetMarketContext() *MarketContext {
 // computeSP500Trend builds the SP500Trend from SPY's latest indicators.
 // Returns nil when SPY data or its 200-day SMA is missing.
 func (d *Detector) computeSP500Trend() *SP500Trend {
-	d.mu.RLock()
-	spy := d.symbolIndicators["SPY"]
-	d.mu.RUnlock()
+	// Prefer daily indicators: the stream's SMA_50/SMA_200 are minute averages.
+	spy := d.freshDaily("SPY")
+	if spy == nil {
+		d.mu.RLock()
+		spy = d.symbolIndicators["SPY"]
+		d.mu.RUnlock()
+	}
 
 	if spy == nil || spy.SMA200 == 0 || spy.Close == 0 {
 		return nil
@@ -479,7 +545,13 @@ func (d *Detector) HasSufficientData() bool {
 	d.mu.RLock()
 	defer d.mu.RUnlock()
 
-	// Need at least SPY
+	// Fresh daily SPY data is sufficient on its own.
+	if daily := d.dailyIndicators["SPY"]; daily != nil && daily.SMA200 > 0 &&
+		d.clock.Now().Sub(daily.Timestamp) <= DailyMaxAge {
+		return true
+	}
+
+	// Otherwise need intraday SPY
 	spy, hasSPY := d.symbolIndicators["SPY"]
 	if !hasSPY || spy == nil {
 		return false
