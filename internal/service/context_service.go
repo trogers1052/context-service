@@ -10,6 +10,7 @@ import (
 	jsoniter "github.com/json-iterator/go"
 
 	"github.com/trogers1052/context-service/internal/config"
+	"github.com/trogers1052/context-service/internal/daily"
 	"github.com/trogers1052/context-service/internal/health"
 	"github.com/trogers1052/context-service/internal/history"
 	"github.com/trogers1052/context-service/internal/kafka"
@@ -119,6 +120,13 @@ type ContextService struct {
 	// temperature derivatives. Nil when history is disabled or unreachable.
 	historyWriter *history.Writer
 
+	// dailySource rebuilds daily closes for the regime symbols (nil = daily
+	// regime disabled; the detector then classifies on intraday indicators).
+	dailySource *daily.Source
+
+	// stabilizer debounces regime changes before they are published.
+	stabilizer *regime.Stabilizer
+
 	// Track which symbols we care about
 	trackedSymbols map[string]bool
 
@@ -168,6 +176,7 @@ func NewContextService(cfg *config.Config, probe *health.Probe) *ContextService 
 		detector:         regime.NewDetectorWithClock(cfg.RegimeSymbols, cfg.SectorSymbols, clk),
 		trackedSymbols:   tracked,
 		sentimentFetcher: sentiment.NewStubFetcher(),
+		stabilizer:       regime.NewStabilizer(cfg.RegimeConfirmRiskOff, cfg.RegimeConfirmRiskOn),
 		publishInterval:  30 * time.Second, // Publish at most every 30 seconds
 		clock:            clk,
 	}
@@ -240,7 +249,7 @@ func (s *ContextService) Initialize(ctx context.Context) error {
 	// Initialize capital-temperature history (optional). A failure here is
 	// non-fatal: the service still runs and publishes, just without banked
 	// history or temperature derivatives.
-	if s.config.TimescaleDSN != "" {
+	if s.config.TimescaleDSN != "" && s.config.HistoryEnabled {
 		hw, err := history.New(ctx, s.config.TimescaleDSN)
 		if err != nil {
 			log.Printf("Warning: capital-temperature history disabled: %v", err)
@@ -248,8 +257,24 @@ func (s *ContextService) Initialize(ctx context.Context) error {
 			s.historyWriter = hw
 			log.Println("Capital-temperature history: connected to TimescaleDB")
 		}
-	} else {
+	} else if s.config.TimescaleDSN == "" {
 		log.Println("TIMESCALE_HOST not set — capital-temperature history disabled")
+	} else {
+		log.Println("CAPITAL_TEMPERATURE_HISTORY=false — capital-temperature history disabled")
+	}
+
+	// Daily regime (optional, needs TimescaleDB). Non-fatal: without it the
+	// detector classifies on the intraday stream, as before.
+	if s.config.TimescaleDSN != "" && s.config.DailyRegimeEnabled {
+		src, err := daily.New(ctx, s.config.TimescaleDSN, s.config.DailyLookbackDays)
+		if err != nil {
+			log.Printf("Warning: daily regime disabled, using intraday indicators: %v", err)
+		} else {
+			s.dailySource = src
+			s.refreshDaily(ctx)
+		}
+	} else {
+		log.Println("Daily regime disabled (needs TIMESCALE_HOST and DAILY_REGIME_ENABLED) — regime uses intraday indicators")
 	}
 
 	log.Println("Context service initialized")
@@ -363,6 +388,10 @@ func (s *ContextService) maybePublishContext() {
 			regime.AttachDerivatives(marketCtx.CapitalTemperature, toSamples(pts), marketCtx.UpdatedAt)
 		}
 	}
+
+	// Debounce regime changes (hysteresis) before change detection, so a
+	// classifier sitting on a threshold doesn't flip the published regime.
+	s.stabilize(marketCtx)
 
 	// Check if context has meaningfully changed
 	if !s.hasContextChanged(marketCtx) {
@@ -500,10 +529,76 @@ func (s *ContextService) Start(ctx context.Context) error {
 		go s.runMacroRefresher(ctx)
 	}
 
+	// Start daily-regime refresher (recomputes daily indicators periodically).
+	if s.dailySource != nil {
+		s.wg.Add(1)
+		go s.runDailyRefresher(ctx)
+	}
+
 	s.wg.Add(1)
 	defer s.wg.Done()
 
 	return s.consumer.Start(ctx)
+}
+
+// stabilize replaces the raw regime on marketCtx with the debounced one and
+// records the raw observation when a change is still awaiting confirmation.
+func (s *ContextService) stabilize(marketCtx *regime.MarketContext) {
+	observed, observedCf := marketCtx.Regime, marketCtx.RegimeConfidence
+	st := s.stabilizer.Apply(s.clock.Now(), observed, observedCf)
+	marketCtx.Regime = st.Regime
+	marketCtx.RegimeConfidence = st.Confidence
+	if st.Pending != "" {
+		marketCtx.RegimeObserved = st.Pending
+		at := st.PendingAt
+		marketCtx.RegimePendingSince = &at
+	}
+}
+
+// refreshDaily recomputes daily indicators for each regime symbol. Failures
+// are logged and leave the previous values in place (the detector ages them
+// out after regime.DailyMaxAge and falls back to intraday indicators).
+func (s *ContextService) refreshDaily(ctx context.Context) {
+	qctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	now := s.clock.Now()
+	for _, sym := range s.config.RegimeSymbols {
+		closes, lastDay, err := s.dailySource.Closes(qctx, sym, now)
+		if err != nil {
+			log.Printf("daily regime: %s query failed: %v", sym, err)
+			continue
+		}
+		ind := daily.Compute(sym, closes)
+		if ind == nil || ind.SMA200 == 0 {
+			log.Printf("daily regime: %s has %d daily bars (need 200) — staying on intraday", sym, len(closes))
+			continue
+		}
+		ind.Timestamp = now
+		s.detector.SetDailyIndicators(ind)
+		log.Printf("daily regime: %s close=%.2f sma50=%.2f sma200=%.2f rsi=%.1f macd=%.3f/%.3f (%d bars, last %s)",
+			sym, ind.Close, ind.SMA50, ind.SMA200, ind.RSI14, ind.MACD, ind.MACDSignal,
+			len(closes), lastDay.Format("2006-01-02"))
+	}
+}
+
+// runDailyRefresher recomputes daily indicators every DailyRefresh until ctx
+// is cancelled.
+func (s *ContextService) runDailyRefresher(ctx context.Context) {
+	defer s.wg.Done()
+	interval := s.config.DailyRefresh
+	if interval <= 0 {
+		interval = 10 * time.Minute
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			s.refreshDaily(ctx)
+		}
+	}
 }
 
 // runMacroRefresher polls the FRED API every 4 hours to refresh VIX and HY
@@ -569,6 +664,7 @@ func (s *ContextService) Stop() {
 	if s.historyWriter != nil {
 		s.historyWriter.Close()
 	}
+	s.dailySource.Close() // nil-safe
 
 	log.Println("Context service stopped")
 }

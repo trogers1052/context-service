@@ -2,6 +2,7 @@ package config
 
 import (
 	"fmt"
+	"time"
 
 	"github.com/trogers1052/trading-go-commons/env"
 )
@@ -38,6 +39,23 @@ type Config struct {
 	// temperature derivatives.
 	TimescaleDSN string
 
+	// HistoryEnabled gates capital-temperature history separately from the
+	// TimescaleDB connection, so a deployment can give the service database
+	// access for the daily regime without also banking history (whose
+	// derivatives feed downstream sizing). Default true keeps prior behaviour.
+	HistoryEnabled bool
+
+	// Daily regime (needs TimescaleDSN). Classifies the regime on daily bars
+	// rebuilt from ohlcv_1min instead of the 1-minute indicator stream.
+	DailyRegimeEnabled bool
+	DailyRefresh       time.Duration // how often to recompute daily indicators
+	DailyLookbackDays  int           // calendar days of 1-min history to load
+
+	// Regime hysteresis: how long a new regime must persist before adoption.
+	// Risk-off (toward BEAR) confirms faster than risk-on (toward BULL).
+	RegimeConfirmRiskOff time.Duration
+	RegimeConfirmRiskOn  time.Duration
+
 	// Service configuration
 	LogLevel string
 }
@@ -65,7 +83,15 @@ func Load() *Config {
 		FREDAPIKey:  env.String("FRED_API_KEY", ""),
 		FREDBaseURL: env.String("FRED_BASE_URL", ""),
 
-		TimescaleDSN: buildTimescaleDSN(),
+		TimescaleDSN:   buildTimescaleDSN(),
+		HistoryEnabled: env.Bool("CAPITAL_TEMPERATURE_HISTORY", true),
+
+		DailyRegimeEnabled: env.Bool("DAILY_REGIME_ENABLED", true),
+		DailyRefresh:       time.Duration(env.Int("DAILY_REGIME_REFRESH_MINUTES", 10)) * time.Minute,
+		DailyLookbackDays:  env.Int("DAILY_REGIME_LOOKBACK_DAYS", 420),
+
+		RegimeConfirmRiskOff: time.Duration(env.Int("REGIME_CONFIRM_RISK_OFF_MINUTES", 15)) * time.Minute,
+		RegimeConfirmRiskOn:  time.Duration(env.Int("REGIME_CONFIRM_RISK_ON_MINUTES", 60)) * time.Minute,
 
 		LogLevel: env.String("LOG_LEVEL", "info"),
 	}

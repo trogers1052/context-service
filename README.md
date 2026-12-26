@@ -57,6 +57,29 @@ A symbol is classified based on three conditions:
 - SPY and QQQ both BEAR → Market BEAR
 - Disagreement → SIDEWAYS
 
+### Timeframe: daily, not the 1-minute stream
+
+The `stock.indicators` stream is computed from **1-minute bars**, so its
+`SMA_200` is a 200-*minute* average and its RSI/MACD describe the last few
+minutes. Classifying the market regime on those made it flip 13–28 times per
+session. When TimescaleDB is configured, the service instead rebuilds
+**regular-session daily closes** for SPY/QQQ from `ohlcv_1min` (not the
+`ohlcv_1day` continuous aggregate, which depends on background jobs) every
+`DAILY_REGIME_REFRESH_MINUTES`, and classifies on a true 200-day SMA, daily
+RSI(14) and daily MACD(12,26,9). The newest bar may be today's forming session.
+The S&P 500 trend (`sp500_trend`) uses the same daily data. If daily data is
+unavailable or older than 80h, it falls back to the stream and publishes
+`"regime_basis": "intraday"`.
+
+### Hysteresis
+
+A newly classified regime is published only after it has persisted for a
+confirmation window — `REGIME_CONFIRM_RISK_OFF_MINUTES` (default 15) for moves
+toward BEAR, `REGIME_CONFIRM_RISK_ON_MINUTES` (default 60) toward BULL. While a
+change is pending the payload carries `regime_observed` and
+`regime_pending_since`. An UNKNOWN observation (data gap) never replaces a
+known regime.
+
 ## Output Format
 
 ```json
@@ -103,6 +126,13 @@ A symbol is classified based on three conditions:
 | FRED_BASE_URL | _(empty)_ | Overrides the FRED endpoint. Empty means the live API; a replay points this at a stub serving historical series |
 | CLOCK_MODE | real | `replay` reads simulated time from Redis; anything else (including a typo) is real |
 | CLOCK_SIM_KEY | sim:clock | Redis key holding RFC3339Nano simulated time |
+| TIMESCALE_HOST | _(empty)_ | TimescaleDB host. Empty disables the daily regime and capital-temperature history. Also `TIMESCALE_PORT` (5433), `TIMESCALE_USER`, `TIMESCALE_PASSWORD`, `TIMESCALE_DB` (stock_db), `TIMESCALE_SSLMODE` |
+| DAILY_REGIME_ENABLED | true | Classify the regime on daily bars (needs TimescaleDB) |
+| DAILY_REGIME_REFRESH_MINUTES | 10 | How often daily indicators are recomputed |
+| DAILY_REGIME_LOOKBACK_DAYS | 420 | Calendar days of 1-minute history loaded (minimum 300) |
+| REGIME_CONFIRM_RISK_OFF_MINUTES | 15 | Persistence required before adopting a more defensive regime (0 = immediate) |
+| REGIME_CONFIRM_RISK_ON_MINUTES | 60 | Persistence required before adopting a more risk-on regime (0 = immediate) |
+| CAPITAL_TEMPERATURE_HISTORY | true | Bank capital-temperature history when TimescaleDB is configured. Set `false` to give the service DB access for the daily regime without enabling history |
 | LOG_LEVEL | info | Log verbosity |
 
 ## Replay mode
